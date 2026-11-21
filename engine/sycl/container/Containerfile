@@ -1,0 +1,231 @@
+# Strata SYCL runtime image, 0.2.17 layout (engine/ + terminal/).
+# Build (context = a clean checkout of the branch):
+#   podman build -t localhost/strata-sycl:0217-<tag> -f Containerfile.0217 .
+# Rev 3 (2026-11-10): moved onto the 0.2.13 upstream layout.
+#   - the engine's ggml is VENDORED at third_party/strata-ggml (no FetchContent,
+#     no network clone for llama.cpp at build time);
+#   - the single-file CMakeLists.txt is split into cmake/backends/*.cmake plus
+#     cmake/strata_ggml.cmake and cmake/strata_geometry.cmake, so the whole
+#     cmake/ tree is copied;
+#   - the model shape is chosen at configure time (STRATA_GEOMETRY, default
+#     flash_next).  Build jobs are -j 6: this host runs Strata itself and a wide
+#     build gets OOM-killed (Rob's rule: never -j32).
+# Rev 2 (2026-10-10): the engine is BUILT in the build stage, on the same
+# Ubuntu 24.04 base as the runtime stage. Rev 1 COPYed a Fedora-44-built
+# binary into this Ubuntu runtime and SYCL found no device (raw L0
+# enumeration worked; the binary also demanded GLIBCXX_3.4.35 — newer than
+# noble ships — which needed an LD_PRELOAD hack to fix). That hack was the
+# evidence: the build host's toolchain is baked into the artifact. The fix is
+# a distro-matched build, not a preload. Build tools live ONLY in the
+# throwaway stage; the shipped image is runtime-only (Rob's constraint).
+#
+# Sources policy (Rob, hard rule 2026-10-10): Intel drivers, libraries and tools
+# come from INTEL-OWNED sources only. NO third-party repos.
+#   - oneAPI (compiler + MKL): apt.repos.intel.com/oneapi
+#   - GPU compute stack (Level Zero loader + driver, compute runtime ICD/ocloc,
+#     graphics compiler IGC, gmmlib): Intel's own GitHub release artifacts
+#     (github.com/oneapi-src/level-zero, github.com/intel/intel-graphics-compiler,
+#     github.com/intel/compute-runtime). These track Intel's current train
+#     (L0 1.33.1 / driver 26.35.39758 / IGC 2.41.x).
+#
+# Engine build mirrors the host AOT config (build-sycl-aot/CMakeCache.txt):
+#   cmake -S sycl -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+#     -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx
+#     -DSTRATA_SYCL_AOT=bmg-g31 -DSTRATA_ENABLE_SYCL=ON -DSTRATA_NATIVE_EXPERTS=ON
+#     -DSTRATA_GEOMETRY=flash_next
+#   No GPU needed: AOT compiles to spirv64_gen offline with ocloc.
+#
+# Build (context = Strata workspace root):
+#   podman build -t localhost/strata-sycl:<tag> \
+#     -f sycl/container/Containerfile --ignorefile sycl/container/.containerignore .
+# Run: /data/models/scripts/podman-strata.sh (single :ro /data/models mount,
+#   /dev/dri passthrough, non-root, label=disable — see PLAN-1-container.md).
+
+# ============================================================================
+FROM docker.io/library/ubuntu:24.04 AS build
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Intel GPU stack version train — shared by both stages (bump together).
+#   CR  = compute-runtime (driver libze-intel-gpu1, ICD, ocloc)
+#   IGC = intel-graphics-compiler
+#   L0  = Level Zero loader + dev headers
+ARG CR_VERSION=26.35.39758.10
+ARG IGC_VERSION=2.41.5
+ARG L0_VERSION=1.33.1
+
+# --- Intel repos (official only): oneAPI apt + Intel GitHub release .debs ---
+#   build tools: icx/icpx + MKL from apt.repos.intel.com; the AOT link needs
+#   ocloc + IGC + gmmlib; the engine compiles against the Level Zero headers
+#   (libze-dev) and links the loader (libze1).
+RUN mkdir -p /usr/share/keyrings /etc/apt/sources.list.d \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl gpg gnupg2 \
+    && curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+       | gpg --dearmor -o /usr/share/keyrings/intel-oneapi-archive-keyring.gpg \
+    && echo 'deb [signed-by=/usr/share/keyrings/intel-oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main' \
+       > /etc/apt/sources.list.d/oneAPI.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential cmake ninja-build git python3 \
+        intel-oneapi-compiler-dpcpp-cpp-2026.1=2026.1.1-325 \
+        intel-oneapi-mkl-devel-2026.1=2026.1.0-236 \
+    && cd /tmp \
+    && curl -fsSLO "https://github.com/oneapi-src/level-zero/releases/download/v${L0_VERSION}/libze1_${L0_VERSION}+u24.04_amd64.deb" \
+    && curl -fsSLO "https://github.com/oneapi-src/level-zero/releases/download/v${L0_VERSION}/libze-dev_${L0_VERSION}+u24.04_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/intel-igc-core-2_${IGC_VERSION}+22716_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/intel-igc-opencl-2_${IGC_VERSION}+22716_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/libigdgmm12_22.10.0_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/intel-ocloc_${CR_VERSION}-0_amd64.deb" \
+    && apt-get install -y --no-install-recommends ./*.deb \
+    && rm -f /tmp/*.deb \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# --- engine sources (context filtered by sycl/container/.containerignore) ---
+# 0.2.13: ggml is vendored at third_party/strata-ggml (was third_party/ggml,
+# fetched at configure time before that), and the build takes the whole cmake/
+# tree (backends/, strata_ggml.cmake, strata_geometry.cmake).
+# 0.2.17 moved every engine source under engine/ (sycl/, src/, include/, cmake/,
+# third_party/ are its subdirectories), so one COPY takes the tree and
+# engine/sycl/CMakeLists.txt resolves STRATA_ROOT to engine/ by itself.
+COPY /engine /opt/src/engine
+# third_party/ggml (engine/third_party/ggml) is NOT the ggml tree: it is the tracked header-only dir the CPU
+# expert kernels include (ggml-common.h / ggml-common-tq.h), and the SYCL CMakeLists takes
+# ${STRATA_ROOT}/third_party/ggml as an include dir. It is inside engine/ now, so the COPY above carries it.
+
+# bash, not /bin/sh (dash): errexit leaks into sourced setvars.sh in dash and
+# kills the RUN mid-source — the same pitfall that killed serve-strata.sh.
+# sycl/tools/build.sh is the host recipe mirrored here (no -e around source).
+# -j 6, not -j 32: this host also serves Strata and a wide build is OOM-killed.
+SHELL ["/bin/bash", "-c"]
+RUN { set +u; . /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1; set -u; } || true; \
+    cd /opt/src \
+    && cmake -S engine/sycl -B build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+      -DSTRATA_SYCL_AOT=bmg-g31 \
+      -DSTRATA_ENABLE_SYCL=ON -DSTRATA_NATIVE_EXPERTS=ON \
+      -DSTRATA_GEOMETRY=flash_next \
+    && cmake --build build --target strata -j 6 \
+    && ENGINE=$(find build -type f -name strata | head -1) && test -n "$ENGINE" \
+    && { echo "engine: $ENGINE"; \
+         MAX=$(objdump -T "$ENGINE" | grep -oE 'GLIBCXX_3\.4\.[0-9]+' | sort -V | tail -1 | grep -oE '[0-9]+$'); \
+         echo "max GLIBCXX demand: 3.4.${MAX:-none} (noble ships 3.4.33)"; \
+         [ "${MAX:-99}" -le 33 ] || { echo "BUILD LEAKED A FOREIGN libstdc++"; exit 1; }; \
+         cp "$ENGINE" /engine; }
+
+# ============================================================================
+FROM docker.io/library/ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 LANG=C.UTF-8 \
+    ONEAPI_DEVICE_SELECTOR=level_zero:0 \
+    SYCL_CACHE_PERSISTENT=0 \
+    ZES_ENABLE_SYSMAN=1
+
+ARG CR_VERSION=26.35.39758.10
+ARG IGC_VERSION=2.41.5
+ARG L0_VERSION=1.33.1
+
+# --- Intel repo (official only): oneAPI runtime via apt.repos.intel.com ---
+RUN mkdir -p /usr/share/keyrings /etc/apt/sources.list.d \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl gpg gnupg2 \
+    && curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+       | gpg --dearmor -o /usr/share/keyrings/intel-oneapi-archive-keyring.gpg \
+    && echo 'deb [signed-by=/usr/share/keyrings/intel-oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main' \
+       > /etc/apt/sources.list.d/oneAPI.list \
+    && apt-get update
+
+# --- oneAPI RUNTIME ONLY: the libraries the engine's ldd demands ---
+#   libsycl.so.9                 <- dpcpp-cpp-runtime
+#   libmkl_sycl_*                <- mkl-sycl-* component packages
+#   libmkl_{intel_lp64,sequential,core}.so.3 all ship inside
+#   intel-oneapi-mkl-core-2026.1 (verified via dpkg -S in the precedent image)
+RUN apt-get install -y --no-install-recommends \
+        intel-oneapi-compiler-dpcpp-cpp-runtime-2026.1=2026.1.1-325 \
+        intel-oneapi-mkl-core-2026.1=2026.1.0-236 \
+        intel-oneapi-mkl-sycl-blas-2026.1=2026.1.0-236 \
+        intel-oneapi-mkl-sycl-data-fitting-2026.1=2026.1.0-236 \
+        intel-oneapi-mkl-sycl-dft-2026.1=2026.1.0-236 \
+        intel-oneapi-mkl-sycl-lapack-2026.1=2026.1.0-236 \
+        intel-oneapi-mkl-sycl-rng-2026.1=2026.1.0-236 \
+        intel-oneapi-mkl-sycl-sparse-2026.1=2026.1.0-236 \
+        intel-oneapi-mkl-sycl-stats-2026.1=2026.1.0-236 \
+        intel-oneapi-mkl-sycl-vm-2026.1=2026.1.0-236 \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# --- GPU userspace: L0 loader + compute driver + ICD, from INTEL releases ---
+# Matched to the host driver train (host: driver 26.35.39758.11 / L0 1.33.1 /
+# IGC 2.41.9). With the older in-image driver stack the SYCL i-quant (IQ3_S/IQ3_XXS)
+# decode path produced garbage in-container while the identical engine was fine
+# bare-metal; matching the driver stack removes that variable. All the packages
+# below are Intel's own release artifacts and are noble-compatible
+# (glibc>=2.38 / libstdc++>=13.1).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl ocl-icd-libopencl1 \
+    && cd /tmp \
+    && curl -fsSLO "https://github.com/oneapi-src/level-zero/releases/download/v${L0_VERSION}/libze1_${L0_VERSION}+u24.04_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/intel-igc-core-2_${IGC_VERSION}+22716_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/intel-igc-opencl-2_${IGC_VERSION}+22716_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/libigdgmm12_22.10.0_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/libze-intel-gpu1_${CR_VERSION}-0_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/intel-opencl-icd_${CR_VERSION}-0_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/intel-ocloc_${CR_VERSION}-0_amd64.deb" \
+    && apt-get install -y --no-install-recommends ./*.deb \
+    && rm -f /tmp/*.deb \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# --- Python server runtime (subset of requirements.txt; no build tools) ---
+# jinja2+markupsafe: serve/frontend.py chat template; regex: tools/strata_tokenizer;
+# psutil: telemetry. numpy/pillow/jsonschema/cmake/ninja left out on purpose —
+# lazy imports or vision/build-only paths, and vision is not wired on the SYCL
+# port at all (docs/INTEL.md "Not done").
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 python3-pip \
+    && pip3 install --no-cache-dir --break-system-packages \
+        jinja2==3.1.6 markupsafe==3.0.3 regex==2026.9.10 psutil==7.2.2 \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# --- engine (from the build stage) + server ---
+COPY --from=build /engine                     /opt/strata/strata
+COPY /terminal/serve                        /opt/strata/terminal/serve
+# 0.2.6 moved shared runtime packages out of serve/ into top-level packages that
+# serve.server, serve.runconfig and serve.lifeline import at start-up.
+COPY /terminal/strata_control               /opt/strata/terminal/strata_control
+COPY /terminal/strata_cli                   /opt/strata/terminal/strata_cli
+COPY /terminal/tools                        /opt/strata/terminal/tools
+COPY /terminal/data                         /opt/strata/terminal/data
+COPY /engine/sycl/serve                     /opt/strata/engine/sycl/serve
+
+# oneAPI runtime libs live outside ld.so's default paths; spell them out
+# explicitly instead of shipping setvars.sh (no /opt/intel oneAPI tree ENV).
+# The umf + tcm dirs are LOAD-BEARING, not decoration (Hai's bisect 2026-10-10):
+# libur_adapter_level_zero{_v2}.so.0 dlopens libumf.so.1, which needs
+# libhwloc.so.15; with either dir missing the UR adapter fails to load,
+# zero platforms register, and the engine dies with SYCL "No device of
+# requested type available" even though raw zeInit/zeDeviceGet work. The
+# libs ship inside the mkl package dependency chain; only the PATH was missing.
+ENV LD_LIBRARY_PATH=/opt/intel/oneapi/compiler/2026.1/lib:/opt/intel/oneapi/compiler/2026.1/lib/compiler:/opt/intel/oneapi/mkl/2026.1/lib:/opt/intel/oneapi/umf/1.1/lib:/opt/intel/oneapi/tcm/1.5/lib
+
+# --- self-check at build time (fail the build, not the boot) ---
+# ldd proves the library closure. The engine itself is NOT run here: it
+# initializes SYCL on startup and the build sandbox has no GPU. Device
+# discovery is proven by the run-script smoke (plan step 5).
+RUN ldd /opt/strata/strata
+# replicate the server's own sys.path bootstrap (serve/server.py:55-56) and
+# load the wrapper the way a real launch does — proves every python dep
+# resolved with the minimal pip set.
+RUN cd /opt/strata && python3 -c \
+    'import importlib.util as u; s=u.spec_from_file_location("server_intel","/opt/strata/engine/sycl/serve/server_intel.py"); s.loader.exec_module(u.module_from_spec(s))'
+
+# non-root; /dev/dri/render nodes are 0666 on the B70 host so no group needed
+RUN useradd -m -u 10001 strata
+USER 10001
+
+ENV STRATA_CONFIG=/data/models/strata/configs/strata-iq3s-2x256k-container.json \
+    STRATA_PORT=8080
+EXPOSE 8080
+WORKDIR /opt/strata
+# exec form keeps the python server as PID 1 so podman stop SIGTERMs the tree
+# cleanly (wrapper would eat the signal and orphan the engine — the exact
+# pitfall seen today when bare-metal bash -lic wrapped the same server).
+CMD ["bash", "-c", "exec python3 engine/sycl/serve/server_intel.py --engine strata --config \"$STRATA_CONFIG\" --host 0.0.0.0 --port \"$STRATA_PORT\""]
