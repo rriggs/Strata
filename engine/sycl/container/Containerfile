@@ -176,13 +176,19 @@ RUN apt-get update \
 
 # --- Python server runtime (subset of requirements.txt; no build tools) ---
 # jinja2+markupsafe: serve/frontend.py chat template; regex: tools/strata_tokenizer;
-# psutil: telemetry. numpy/pillow/jsonschema/cmake/ninja left out on purpose —
-# lazy imports or vision/build-only paths, and vision is not wired on the SYCL
-# port at all (docs/INTEL.md "Not done").
+# psutil: telemetry. pillow/jsonschema/cmake/ninja left out on purpose — lazy
+# imports or vision/build-only paths, and vision is not wired on the SYCL port at
+# all (docs/INTEL.md "Not done").
+# llguidance: constrained decoding for the JSON response formats (serve/constrain.py).
+# Opt-in upstream, but a served build should take the mask when the engine offers
+# one, so it is installed here. numpy comes with it: llguidance.numpy imports it,
+# which is how a broken install fails at start-up rather than per request.
+# 1.9.1 is the version constrain.py's draft-rollback cost was measured on.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 python3-pip \
     && pip3 install --no-cache-dir --break-system-packages \
         jinja2==3.1.6 markupsafe==3.0.3 regex==2026.9.10 psutil==7.2.2 \
+        llguidance==1.9.1 numpy==2.5.5 \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # --- engine (from the build stage) + server ---
