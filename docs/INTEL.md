@@ -239,8 +239,13 @@ with Coder IQ1_M 1,024 MiB fits all 12,288 experts with 2 GB of VRAM free.
   `gtt` and `system` of the GPU clients this user can see (on a laptop, the desktop's too). The server's free-memory checks (`min_free_vram_mib`, the room for a GPU picture reader) count
   `MemAvailable` plus `GPUReclaim` from `/proc/meminfo` there. The root sampler
   (`engine/sycl/tools/gpustat.py`, `gpustat.service`) is optional: when it runs, its `/run/gpustat.json` is used first, and it also sees
-  other users' processes. PCIe traffic needs Intel PMT, which is root-only unless the host grants it; without it the Monitor leaves
-  that reading empty. A run config may name a `model_switcher`; the web app's header then gets a Model menu.
+  other users' processes. PCIe traffic needs Intel PMT, whose sysfs node (`/sys/class/intel_pmt/telem*/telem`) the kernel creates
+  `0440 root:root`. The host can grant it, and then no root is needed: install
+  `engine/sycl/tools/99-intel-pmt-telemetry.rules` and `engine/sycl/tools/intel-pmt-perms.sh` once (the rule's
+  header has the three commands), which hands the node to group `render`. Without that grant `sysman` refuses and
+  the Monitor leaves that reading empty. A container must carry the group in: `--group-add=keep-groups` with
+  rootless podman, `--group-add $(getent group render | cut -d: -f3)` with docker.
+  A run config may name a `model_switcher`; the web app's header then gets a Model menu.
 - **Logprobs.** `/v1/chat/completions` takes `"logprobs": true` and `"top_logprobs": 0..20` through `server_intel.py`, streamed
   or not. Not on `/v1/completions` or the Anthropic endpoint.
 
