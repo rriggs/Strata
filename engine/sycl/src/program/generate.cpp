@@ -9185,11 +9185,15 @@ int main(int argc, char **argv) try {
         // touches the disk.  One stage only (a layer split's stage images are not written).  The file format, its identity
         // and its read limits are the session SAVE's.
         //
-        // Unlike the CUDA engine's, this write runs on the serve thread: this engine has no BackgroundWriter, so the
-        // request that evicts a conversation waits for the file.  SpillCost is what keeps that from being a loss - only a
-        // conversation whose prefill costs more than the disk round trip is written, so a cheap re-read never pays for it.
+        // This engine's P2 step 2c: a conversation the RAM cache evicts is written by a background writer, so the
+        // request that evicted it does not wait for the file.  The image stays in RAM (and the physical-RAM gate sees
+        // it) until this thread takes it back from the writer (spill_reclaim), on the same points as the CUDA engine.
+        // The RAM floor after a capture stays synchronous: there the memory has to come back at once.  SpillCost
+        // decides what is worth writing either way - only a conversation whose prefill costs more than the disk round
+        // trip is written, so a cheap re-read never pays for it.
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
+        std::optional<strata::core::BackgroundWriter<strata::core::SavedConversation>> spill_writer;
         strata::core::SpillCost spill_cost;
         if (conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0) {
             std::filesystem::path root;
@@ -9247,6 +9251,20 @@ int main(int argc, char **argv) try {
             } else {
                 std::fprintf(stderr, "strata serve: conversation cache: no SSD tier: %s\n", why.c_str());
             }
+            // P2 step 2c: the identity is made here, on this thread and before the writer exists.  It is what this
+            // model's session files are bound to; computed lazily on the first write it would be a write to `spill_id`
+            // from the writer thread while the serve loop reads it (the restore's read limits).  A model that cannot be
+            // fingerprinted has no tier from the start, instead of losing it on the first write.
+            if (cap > 0) {
+                std::string e;
+                strata::core::SessionFileIdentity id;
+                if (session_identity(id, e, {})) spill_id = id;
+                else {
+                    std::fprintf(stderr, "strata serve: conversation cache: no SSD tier: the model cannot be "
+                                         "fingerprinted (%s)\n", e.c_str());
+                    spill.close();
+                }
+            }
         }
         std::mutex spill_cost_mu;
         // On this thread: whether `img` goes to the SSD tier at all - the tier is on, one stage, and the cost rule says the
@@ -9265,20 +9283,12 @@ int main(int argc, char **argv) try {
             }
             return true;
         };
-        // Writes one conversation to the SSD tier; its serial, 0 when it could not be written.  Never throws.
+        // Writes one conversation to the SSD tier; its serial, 0 when it could not be written.  Never throws.  Runs on
+        // the serve thread (the RAM floor's) or on the writer's (an evicted conversation's).
         auto spill_write = [&](const strata::core::SavedConversation& img, const char* why) -> uint64_t {
             try {
-                if (!spill_id) {
-                    std::string e;
-                    strata::core::SessionFileIdentity id;
-                    if (!session_identity(id, e, {})) {
-                        std::fprintf(stderr, "strata serve: conversation cache: no SSD tier from now on: the model cannot "
-                                             "be fingerprinted (%s)\n", e.c_str());
-                        spill.close();
-                        return 0;
-                    }
-                    spill_id = id;
-                }
+                // (the identity was made before the writer started: an unset one is a tier that never opened)
+                if (!spill_id) return 0;
                 std::string e;
                 uint64_t serial = 0;
                 const auto t0 = Clock::now();
@@ -9306,11 +9316,52 @@ int main(int argc, char **argv) try {
         auto spill_put = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
             return spill_ready(img, why) && spill_write(img, why) != 0;
         };
+        // P2 step 2c: the background writer.  At most one image is written at a time and one waits behind it
+        // (conversation_spill.hpp:442-448): what it holds in RAM is at most two images over the cache's budget, and the
+        // physical-RAM gate sees them (they are still allocated).  A written image is not freed on the writer's thread:
+        // it is taken back here (spill_reclaim) and freed on this one, the one that owns the cache's allocators.
+        //
+        // STRATA_SPILL_WRITER_MIB bounds what the writer may hold.  Unset (the CUDA engine's behaviour) is unbounded;
+        // on this engine an image can be gigabytes - a 246K-token conversation is ~4.6 GB - so two held ones are not
+        // free the way they are on a 118 MB card image, and a box running a resident expert arena may want the bound.
+        // Past it the eviction writes synchronously, which is what this engine did before the writer, so the fallback
+        // is never worse.  STRATA_SPILL_SYNC=1 forces that path (diagnosis, A/B against the writer).
+        size_t spill_writer_cap = 0;   // bytes; 0 = no bound
         if (spill.enabled()) {
+            if (const char* wm = std::getenv("STRATA_SPILL_WRITER_MIB"))
+                spill_writer_cap = (size_t) std::max<long long>(std::atoll(wm), 0) << 20;
+            if (std::getenv("STRATA_SPILL_SYNC") == nullptr) {
+                spill_writer.emplace(
+                    [&](const strata::core::SavedConversation& s) -> uint64_t {
+                        return spill_write(s, "evicted from RAM, written in the background");
+                    },
+                    [] { strata::core::spill_detail::lower_thread_priority(); });   // (it gives way to the serve loop)
+            }
             conversations.set_evict_sink([&](strata::core::SavedConversation&& v) {
-                if (spill_ready(v, "evicted from RAM")) spill_write(v, "evicted from RAM");
+                if (!spill_ready(v, "evicted from RAM")) return;
+                strata::core::SavedConversation victim = std::move(v);
+                if (spill_writer) {
+                    size_t held = 0;
+                    if (spill_writer_cap != 0)
+                        spill_writer->for_each_held([&](const strata::core::SavedConversation& h) { held += h.bytes(); });
+                    if (spill_writer_cap == 0 || held < spill_writer_cap) {
+                        spill_writer->push(std::move(victim));
+                        return;
+                    }
+                    std::fprintf(stderr, "strata serve: conversation cache: writing %zu tokens out on this thread "
+                                         "(the writer holds %zu MiB, at its %zu MiB bound)\n",
+                                 victim.live.ids.size(), held >> 20, spill_writer_cap >> 20);
+                }
+                spill_write(victim, "evicted from RAM");
             });
         }
+        // the writer's written images, freed here (they are on the SSD tier); the bytes freed
+        auto spill_reclaim = [&]() -> size_t {
+            if (!spill_writer) return 0;
+            size_t n = 0;
+            for (auto& d : spill_writer->take_done()) n += d.item.bytes();
+            return n;
+        };
 
         // What a park captures: the main session's conversation (park_current) or an idle batch slot's (park_slot:
         // the reply it decoded, before an admission overwrites it).  One budget / admission / snapshot path for both.
@@ -12351,6 +12402,38 @@ int main(int argc, char **argv) try {
             auto parked = conversations.best(ids, req_imgs, want_cvec);
             std::optional<strata::core::SavedConversation> incoming;
             if (parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(conversations.take(parked.index));
+            // P2 step 2c: a conversation the background writer still holds is still in RAM.  When it serves this prompt
+            // best it is taken back as it is (waiting for the one write in flight, if it is that one) and its SSD copy
+            // dropped - no read at all.  The RAM tier's own choice stands when it gives more.
+            if (!incoming && spill_writer && stages.empty()) {
+                const int64_t floor_tokens = std::max({resume, slot_tokens, parked.tokens});
+                int64_t held = 0;
+                spill_writer->for_each_held([&](const strata::core::SavedConversation& s) {
+                    held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec).first);
+                });
+                if (held > floor_tokens) {
+                    const auto t0 = Clock::now();
+                    spill_writer->wait_idle();
+                    auto done = spill_writer->take_done();
+                    size_t at = SIZE_MAX;
+                    std::pair<int64_t, bool> m{0, false};
+                    for (size_t i = 0; i < done.size(); ++i) {
+                        const auto mi = strata::core::conversation_image_prefix(done[i].item, ids, req_imgs, want_cvec);
+                        if (mi.first > m.first) { m = mi; at = i; }
+                    }
+                    if (at != SIZE_MAX && m.first > floor_tokens) {
+                        if (done[at].serial != 0) spill.drop_serial(done[at].serial);
+                        std::fprintf(stderr, "strata serve: conversation cache: took %zu tokens back from the SSD writer, "
+                                             "still in RAM, in %.1f ms (this prompt starts with %lld of them)\n",
+                                     done[at].item.live.ids.size(),
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) m.first);
+                        incoming.emplace(std::move(done[at].item));
+                        parked = strata::core::ConversationCache::Match{SIZE_MAX, m.first, m.second, 0};
+                    }
+                }   // (the other written ones are freed below: they are on the SSD tier)
+            }
+            // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
+            (void) spill_reclaim();
             // The SSD tier: a conversation the RAM tier no longer holds, when it gives this prompt more than anything else
             // here does.  Read with the same limits a session file gets, so an entry this build cannot restore is refused
             // rather than loaded short.

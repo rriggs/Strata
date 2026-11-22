@@ -586,6 +586,51 @@ int main() {
             g5.release();
             check(w.wait_idle_until(std::chrono::steady_clock::now() + 5s) && w.idle(), "wait_idle_until succeeds once idle");
         }
+        {   // a push waiting for room goes on when the queue is emptied (take_queued) or #879's clear runs: it must not
+            // deadlock, and it must not lose its item
+            Gate g3;
+            BackgroundWriter<int> w([&](const int& v) -> uint64_t { g3.enter(); return (uint64_t) v; });
+            w.push(1);   // in flight, held inside the gate
+            g3.wait_entered(1);
+            w.push(2);   // queued
+            std::atomic<bool> third_in{false};
+            std::thread t([&] { w.push(3); third_in = true; });
+            std::this_thread::sleep_for(150ms);
+            check(!third_in.load(), "a third push waits for room");
+            const auto released = w.take_queued();
+            check(released.size() == 1 && released[0] == 2, "take_queued gives the waiting push its room");
+            t.join();
+            g3.release();
+            w.wait_idle();
+            const auto done = w.take_done();
+            check(third_in.load() && done.size() == 2 && done[0].item == 1 && done[1].item == 3,
+                  "the push that waited is written, after the one in flight");
+        }
+        {   // the bytes the writer holds (what a held-bytes cap sums): queued + in flight + written but not taken, and
+            // zero once they are taken back
+            Gate g4;
+            auto img2 = [](std::vector<int32_t> ids, size_t n) {
+                SavedConversation s;
+                s.live.ids = ids;
+                s.live.gdn.assign(n, 1);
+                s.cvec = true;
+                return s;
+            };
+            const size_t b1 = img2({1, 2}, 1 << 20).bytes(), b2 = img2({3, 4, 5}, 2 << 20).bytes();
+            BackgroundWriter<SavedConversation> w([&](const SavedConversation& s) -> uint64_t { g4.enter(); return s.live.ids.size(); });
+            w.push(img2({1, 2}, 1 << 20));
+            g4.wait_entered(1);
+            w.push(img2({3, 4, 5}, 2 << 20));
+            size_t held = 0;
+            w.for_each_held([&](const SavedConversation& s) { held += s.bytes(); });
+            check(held == b1 + b2, "for_each_held counts the one in flight and the one queued");
+            g4.release();
+            w.wait_idle();
+            const auto done = w.take_done();
+            size_t after = 0;
+            w.for_each_held([&](const SavedConversation& s) { after += s.bytes(); });
+            check(done.size() == 2 && after == 0, "take_done hands them back and the writer holds nothing");
+        }
         // a SavedConversation through the real SSD tier, while the serve thread matches and takes by serial
         auto img = [](std::vector<int32_t> ids, uint8_t fill) {
             SavedConversation s;
