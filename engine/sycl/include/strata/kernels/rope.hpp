@@ -14,9 +14,12 @@
 // enters once, here, at build time (`rope_scaling.hpp`).
 #pragma once
 
+// Host-only builds (the CPU rope-table test) have no SYCL headers in reach; nothing declared here needs them.
+#if defined(SYCL_LANGUAGE_VERSION) || defined(__HIPCC__)
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#endif
 #include <cstdint>
 
 #include "strata/kernels/rope_scaling.hpp"

@@ -32,9 +32,13 @@
 // the cache is stored POST-RoPE, so a mid-run change would mix two scalings in one cache.
 #pragma once
 
+// Host-only builds (the CPU rope-table test) have no SYCL headers in reach: everything below is plain C++ and
+// the three transcendentals go through rope_math_* so the table builder compiles without a device toolkit.
+#if defined(SYCL_LANGUAGE_VERSION) || defined(__HIPCC__)
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
+#endif
 #include <cmath>
 
 #include "strata/kernels/rope_scaling_type.hpp"   // RopeScalingType, STRATA_ROPE_SCALING_HD

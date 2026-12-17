@@ -378,6 +378,8 @@ if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: the generic engine sources name the
   list(APPEND _kernel_files src/kernels/loop_adapter_stub.cpp)
 endif()
 strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/platform/direct_file.cpp)
+# the host float64 RoPE table builder (rope_table.cpp, split out of kernels/cuda/rope.cu so the CPU test can link it)
+list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/rope_table.cpp)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_xmx.dp.cpp)   # port-only: the XMX prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_union.dp.cpp) # port-only: the same over 8-query selection unions
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp) # port-only: the int8 DPAS (ESIMD) prompt attention
@@ -638,6 +640,19 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(kqp_b70_burst_test ${STRATA_ROOT}/tests/core/kqp_b70_burst_test.cpp)
   target_include_directories(kqp_b70_burst_test PRIVATE ${STRATA_ROOT}/include)
   add_test(NAME kqp_b70_burst_test COMMAND kqp_b70_burst_test)
+  # Host-only: the float64 RoPE table at positions through 262144 for none/linear/YaRN, against an independent
+  # long-double reference. The previous rope coverage (rope_parity) stopped at 32 positions, so a table error
+  # that only appears at long positions was invisible; this is the artifact's real serving range.
+  add_executable(rope_table_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/rope_table_test.cpp
+                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/rope_table.cpp)
+  target_include_directories(rope_table_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                     ${STRATA_ROOT}/include)
+  add_test(NAME rope_table_test COMMAND rope_table_test)
+  # Host-only measurement (not a gate): how far the analytic float32 angle path sits from the float64 table.
+  add_executable(rope_angle_gap ${CMAKE_CURRENT_SOURCE_DIR}/tools/rope_angle_gap.cpp
+                                ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/rope_table.cpp)
+  target_include_directories(rope_angle_gap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                   ${STRATA_ROOT}/include)
   # Host-only: the CPU jobs of a verify window (WindowJobs); no SYCL runtime or GPU.
   add_executable(window_jobs_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/window_jobs_test.cpp)
   target_include_directories(window_jobs_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${STRATA_ROOT}/include)
