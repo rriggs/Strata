@@ -3,6 +3,9 @@
 build/
 build-*/
 dist/
+/third_party/
+/audits/
+runs/
 .venv/
 venv/
 __pycache__/
