@@ -16,19 +16,22 @@ Status: proposed; no execution until approved. No push without separate approval
   a stale base (486 commits behind current main) and has no SYCL mask
   implementation; its own limits say CUDA/HIP only. If upstream lands #9244,
   port #3800's SYCL half onto it first.
-- **`STRATA_HC_Q8` local skip (`34bc97095`).** Upstream has its own
-  `STRATA_HC_Q8` that keeps BF16 copies in the arena. Our local commit drops them
-  and adds per-stream scratch (+11.4% measured on 0.2.17). Re-derive on the
-  upstream implementation and re-measure; fall back to upstream behavior if it
-  does not reproduce.
-- **`--indexer-top-k` (`ebdf038cb`).** Still absent upstream. Keep the runtime
-  override only if we need it; otherwise remove `--indexer-top-k 2048` from the
-  prod config and use the GGUF geometry default (2048).
-- **Container llguidance.** Main's default install no longer pins llguidance.
-  Our served image needs `llguidance==1.9.1` + `numpy` if #3800 stays; retarget
-  `0bcc60ea0` onto the 0.2.33 container.
-- **PCIe PMT permission (`08cc0a979`).** Upstream removed the rule/helper files.
-  Drop unless the Monitor traffic graph still needs the host grant on our host.
+- **`STRATA_HC_Q8` local skip (`34bc97095`) — DROP.** Upstream has its own
+  `STRATA_HC_Q8`; use upstream behavior only. Do not port the local no-BF16-copy
+  path or its `STRATA_HC_NO_SKIP` switch.
+- **`--indexer-top-k` (`ebdf038cb`) — DROP.** Remove the flag and drop
+  `--indexer-top-k 2048` from the production config; use the GGUF geometry
+  default (2048).
+- **Container llguidance — KEEP if #3800 stays.** Main's default install no
+  longer pins llguidance. Retarget `0bcc60ea0` (`llguidance==1.9.1` + `numpy`)
+  onto the 0.2.33 container.
+- **PCIe PMT permission (`08cc0a979`) — KEEP.** This is host-install tooling, not
+  engine code: a udev rule (`/etc/udev/rules.d/99-intel-pmt-telemetry.rules`) and
+  helper (`/usr/local/sbin/intel-pmt-perms.sh`) that chgrp the Intel PMT sysfs
+  node to group `render`, plus the `docs/INTEL.md` paragraph. Re-apply it cleanly
+  on 0.2.33; the container must carry the group (`--group-add=keep-groups` with
+  rootless podman, `--group-add $(getent group render | cut -d: -f3)` with
+  docker).
 
 ## 1. Stage 0: freeze live production and baseline
 
@@ -65,20 +68,22 @@ Recommended topology:
      wiring against current call sites.
    - `a4bd1cfc5` spill read limits: verify whether upstream already carries the
      same draft-layer limit fix; keep only if still missing.
-   - `34bc97095` `STRATA_HC_Q8` no-BF16-copy path; re-implement on upstream
-     `native_dense.cpp` and test/measure.
-   - `ebdf038cb` `--indexer-top-k` only if needed (decision above).
    - `0bcc60ea0` container llguidance/numpy plus the container recipe delta
      retargeted to the 0.2.33 container.
+   - `08cc0a979` PCIe PMT host rule/helper and the `docs/INTEL.md` paragraph,
+     retargeted to the 0.2.33 docs layout. No engine code.
    - `4cc6bbbc0` audit notes and `.gitignore` entries.
 4. Drop as upstreamed, obsolete, or superseded:
    - `f194b3582` SYCL ConversationSpill (upstream now has it).
    - `d0540ad76` checkpoint carry (upstreamed).
    - `a47922338` old #3800 port and its old merge-resolution commits
      (`51aaaa2fd`, `38c612b40`, `80c92284c`, etc.); replaced by #3800 head.
+   - `34bc97095` local `STRATA_HC_Q8` no-BF16-copy path (decision: use upstream
+     `STRATA_HC_Q8` only).
+   - `ebdf038cb` `--indexer-top-k` (decision: drop; remove
+     `--indexer-top-k 2048` from the production config).
    - `152abf41d` 0.2.17 container retarget; `3142b66b9`, `cc06e2d26`,
      `b4a305a1a` old layout/CI/Docker fixes superseded by 0.2.33.
-   - `08cc0a979` PCIe PMT rules unless the Monitor still requires them.
 5. Gate: diff against `origin/main` contains only our intended SYCL/model carry;
    every dropped commit has a disposition note in the sync audit file.
 
@@ -107,8 +112,8 @@ Recommended topology:
 
 1. Inspect slots and stop production by exact container identity; announce the
    window. Never run two engines against the same card.
-2. Start candidate with the production Qwen3.8-Flash-Next IQ3_S config, adjusted
-   only for removed flags (e.g. `--indexer-top-k` if dropped). Verify:
+2. Start candidate with the production Qwen3.8-Flash-Next IQ3_S config, with
+   `--indexer-top-k 2048` removed (default is 2048). Verify:
    - health, `/v1/models`, `/v1/status`: engine 0.1.83+, context 262144,
      `constrained_decoding: true` if mask is carried.
    - MTP/drafting loads and accepts drafts; `--kv-resident` behavior.
@@ -137,7 +142,8 @@ server where needed:
   GSQ-RCO/K-quant path is exercised.
 - Spill writer A/B (`STRATA_SPILL_SYNC=1` vs writer) on the new tree; verify the
   previous ~+500 ms paired improvement still holds.
-- `STRATA_HC_Q8` upstream vs our skip path, if re-derived.
+- Verify PCIe traffic readings appear in `/metrics` with the PMT rule installed
+  and `--group-add=keep-groups`; without them they stay empty.
 - Setup default `--spec 2` on a single B-series card without draft layer: verify
   our production config keeps explicit `--spec`/`--mtp`.
 
@@ -164,5 +170,5 @@ regression has a documented cause and mitigation.
   images until acceptance.
 - Feed back B70 measurements to upstream: #3800 SYCL validation, Qwen4 SYCL
   main-route/vision behavior, and any regression found.
-- Keep `--indexer-top-k` / PCIe rules only if still needed; otherwise remove
-  local config flags and docs references cleanly.
+- Keep the PCIe PMT host rule/helper and `docs/INTEL.md` paragraph; verify the
+  host install commands still match the 0.2.33 docs.
