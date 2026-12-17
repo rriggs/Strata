@@ -127,3 +127,6 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+# local B70 workspace: vendored llama.cpp checkout and agent run logs
+/third_party/
+/runs/
