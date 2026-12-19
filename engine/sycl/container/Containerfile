@@ -111,7 +111,17 @@ RUN { set +u; . /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1; set -u; } 
          MAX=$(objdump -T "$ENGINE" | grep -oE 'GLIBCXX_3\.4\.[0-9]+' | sort -V | tail -1 | grep -oE '[0-9]+$'); \
          echo "max GLIBCXX demand: 3.4.${MAX:-none} (noble ships 3.4.33)"; \
          [ "${MAX:-99}" -le 33 ] || { echo "BUILD LEAKED A FOREIGN libstdc++"; exit 1; }; \
-         cp "$ENGINE" /engine; }
+         cp "$ENGINE" /engine; } \
+    && cmake -S engine/src/nemochonk/sycl/ncsy -B build-ncsy -G Ninja \
+      -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icx \
+      -DNCSY_TARGETS=intel_gpu_bmg_g31 \
+    && cmake --build build-ncsy -j 6 \
+    && NCSY=$(find build-ncsy -type f -name strata-nemochonk | head -1) && test -n "$NCSY" \
+    && { echo "nemochonk engine: $NCSY"; \
+         MAX=$(objdump -T "$NCSY" | grep -oE 'GLIBCXX_3\.4\.[0-9]+' | sort -V | tail -1 | grep -oE '[0-9]+$'); \
+         echo "ncsy max GLIBCXX demand: 3.4.${MAX:-none}"; \
+         [ "${MAX:-99}" -le 33 ] || { echo "NCSY LEAKED A FOREIGN libstdc++"; exit 1; }; \
+         cp "$NCSY" /nemochonk; }
 
 # ============================================================================
 FROM docker.io/library/ubuntu:24.04
@@ -188,11 +198,14 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 python3-pip \
     && pip3 install --no-cache-dir --break-system-packages \
         jinja2==3.1.6 markupsafe==3.0.3 regex==2026.9.10 psutil==7.2.2 \
+        pyyaml==6.0.3 tqdm==4.70.1 requests==2.34.2 pillow==13.0.0 zstandard==0.25.0 \
+        certifi==2026.10.19 charset-normalizer==3.5.1 idna==3.20 urllib3==2.8.0 \
         llguidance==1.9.1 numpy==2.5.5 \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # --- engine (from the build stage) + server ---
 COPY --from=build /engine                     /opt/strata/strata
+COPY --from=build /nemochonk                  /opt/strata/strata-nemochonk
 COPY /terminal/serve                        /opt/strata/terminal/serve
 # 0.2.6 moved shared runtime packages out of serve/ into top-level packages that
 # serve.server, serve.runconfig and serve.lifeline import at start-up.
