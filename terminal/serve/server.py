@@ -9357,7 +9357,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                                                   "content_block": {"type": "text", "text": ""}}
                     yield "content_block_delta", {"type": "content_block_delta", "index": index,
                                                   "delta": {"type": "text_delta", "text": text}}
-                    yield close()
+                    yield from close()
             # the final counts (message_start could only say the whole prompt): what was read now stays for the next
             # request, a cache write; input_tokens keeps the last token, as 0 makes Claude Code count the prompt twice (#1013)
             whole = max(len(ids), int(x.get("prompt_tokens") or 0))     # (pictures: their tokens count)
