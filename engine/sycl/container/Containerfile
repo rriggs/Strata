@@ -49,9 +49,14 @@ ENV DEBIAN_FRONTEND=noninteractive
 #   CR  = compute-runtime (driver libze-intel-gpu1, ICD, ocloc)
 #   IGC = intel-graphics-compiler
 #   L0  = Level Zero loader + dev headers
-ARG CR_VERSION=26.35.39758.10
-ARG IGC_VERSION=2.41.5
-ARG L0_VERSION=1.33.1
+# The host is on the Fedora 26.40.40196 train (driver 26.40.40196.17,
+# IGC 2.42.14, L0 1.34.0); the image uses the matching Intel GitHub release
+# tags (distro revisions differ slightly).
+ARG CR_VERSION=26.40.40196.8
+ARG IGC_VERSION=2.42.6
+ARG IGC_BUILD=23070
+ARG GMMLIB_VERSION=22.10.2
+ARG L0_VERSION=1.34.0
 
 # --- Intel repos (official only): oneAPI apt + Intel GitHub release .debs ---
 #   build tools: icx/icpx + MKL from apt.repos.intel.com; the AOT link needs
@@ -67,14 +72,14 @@ RUN mkdir -p /usr/share/keyrings /etc/apt/sources.list.d \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential cmake ninja-build git python3 \
-        intel-oneapi-compiler-dpcpp-cpp-2026.1=2026.1.1-325 \
-        intel-oneapi-mkl-devel-2026.1=2026.1.0-236 \
+        intel-oneapi-compiler-dpcpp-cpp-2026.3=2026.3.0-625 \
+        intel-oneapi-mkl-devel-2026.3=2026.3.0-543 \
     && cd /tmp \
     && curl -fsSLO "https://github.com/oneapi-src/level-zero/releases/download/v${L0_VERSION}/libze1_${L0_VERSION}+u24.04_amd64.deb" \
     && curl -fsSLO "https://github.com/oneapi-src/level-zero/releases/download/v${L0_VERSION}/libze-dev_${L0_VERSION}+u24.04_amd64.deb" \
-    && curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/intel-igc-core-2_${IGC_VERSION}+22716_amd64.deb" \
-    && curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/intel-igc-opencl-2_${IGC_VERSION}+22716_amd64.deb" \
-    && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/libigdgmm12_22.10.0_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/intel-igc-core-2_${IGC_VERSION}+${IGC_BUILD}_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/intel-igc-opencl-2_${IGC_VERSION}+${IGC_BUILD}_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/libigdgmm12_${GMMLIB_VERSION}_amd64.deb" \
     && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/intel-ocloc_${CR_VERSION}-0_amd64.deb" \
     && apt-get install -y --no-install-recommends ./*.deb \
     && rm -f /tmp/*.deb \
@@ -131,9 +136,11 @@ ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 LANG=C.UTF-8 \
     SYCL_CACHE_PERSISTENT=0 \
     ZES_ENABLE_SYSMAN=1
 
-ARG CR_VERSION=26.35.39758.10
-ARG IGC_VERSION=2.41.5
-ARG L0_VERSION=1.33.1
+ARG CR_VERSION=26.40.40196.8
+ARG IGC_VERSION=2.42.6
+ARG IGC_BUILD=23070
+ARG GMMLIB_VERSION=22.10.2
+ARG L0_VERSION=1.34.0
 
 # --- Intel repo (official only): oneAPI runtime via apt.repos.intel.com ---
 RUN mkdir -p /usr/share/keyrings /etc/apt/sources.list.d \
@@ -149,23 +156,24 @@ RUN mkdir -p /usr/share/keyrings /etc/apt/sources.list.d \
 #   libsycl.so.9                 <- dpcpp-cpp-runtime
 #   libmkl_sycl_*                <- mkl-sycl-* component packages
 #   libmkl_{intel_lp64,sequential,core}.so.3 all ship inside
-#   intel-oneapi-mkl-core-2026.1 (verified via dpkg -S in the precedent image)
+#   intel-oneapi-mkl-core-2026.3 (verified via dpkg -S in the precedent image)
 RUN apt-get install -y --no-install-recommends \
-        intel-oneapi-compiler-dpcpp-cpp-runtime-2026.1=2026.1.1-325 \
-        intel-oneapi-mkl-core-2026.1=2026.1.0-236 \
-        intel-oneapi-mkl-sycl-blas-2026.1=2026.1.0-236 \
-        intel-oneapi-mkl-sycl-data-fitting-2026.1=2026.1.0-236 \
-        intel-oneapi-mkl-sycl-dft-2026.1=2026.1.0-236 \
-        intel-oneapi-mkl-sycl-lapack-2026.1=2026.1.0-236 \
-        intel-oneapi-mkl-sycl-rng-2026.1=2026.1.0-236 \
-        intel-oneapi-mkl-sycl-sparse-2026.1=2026.1.0-236 \
-        intel-oneapi-mkl-sycl-stats-2026.1=2026.1.0-236 \
-        intel-oneapi-mkl-sycl-vm-2026.1=2026.1.0-236 \
+        intel-oneapi-compiler-dpcpp-cpp-runtime-2026.3=2026.3.0-625 \
+        intel-oneapi-mkl-core-2026.3=2026.3.0-543 \
+        intel-oneapi-mkl-sycl-blas-2026.3=2026.3.0-543 \
+        intel-oneapi-mkl-sycl-data-fitting-2026.3=2026.3.0-543 \
+        intel-oneapi-mkl-sycl-dft-2026.3=2026.3.0-543 \
+        intel-oneapi-mkl-sycl-lapack-2026.3=2026.3.0-543 \
+        intel-oneapi-mkl-sycl-rng-2026.3=2026.3.0-543 \
+        intel-oneapi-mkl-sycl-sparse-2026.3=2026.3.0-543 \
+        intel-oneapi-mkl-sycl-stats-2026.3=2026.3.0-543 \
+        intel-oneapi-mkl-sycl-vm-2026.3=2026.3.0-543 \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # --- GPU userspace: L0 loader + compute driver + ICD, from INTEL releases ---
-# Matched to the host driver train (host: driver 26.35.39758.11 / L0 1.33.1 /
-# IGC 2.41.9). With the older in-image driver stack the SYCL i-quant (IQ3_S/IQ3_XXS)
+# Matched to the host driver train (host Fedora: driver 26.40.40196.17 / L0 1.34.0 /
+# IGC 2.42.14; image: Intel release tags 26.40.40196.8 / 1.34.0 / 2.42.6). With the older
+# in-image driver stack the SYCL i-quant (IQ3_S/IQ3_XXS)
 # decode path produced garbage in-container while the identical engine was fine
 # bare-metal; matching the driver stack removes that variable. All the packages
 # below are Intel's own release artifacts and are noble-compatible
@@ -174,9 +182,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl ocl-icd-libopencl1 \
     && cd /tmp \
     && curl -fsSLO "https://github.com/oneapi-src/level-zero/releases/download/v${L0_VERSION}/libze1_${L0_VERSION}+u24.04_amd64.deb" \
-    && curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/intel-igc-core-2_${IGC_VERSION}+22716_amd64.deb" \
-    && curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/intel-igc-opencl-2_${IGC_VERSION}+22716_amd64.deb" \
-    && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/libigdgmm12_22.10.0_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/intel-igc-core-2_${IGC_VERSION}+${IGC_BUILD}_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION}/intel-igc-opencl-2_${IGC_VERSION}+${IGC_BUILD}_amd64.deb" \
+    && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/libigdgmm12_${GMMLIB_VERSION}_amd64.deb" \
     && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/libze-intel-gpu1_${CR_VERSION}-0_amd64.deb" \
     && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/intel-opencl-icd_${CR_VERSION}-0_amd64.deb" \
     && curl -fsSLO "https://github.com/intel/compute-runtime/releases/download/${CR_VERSION}/intel-ocloc_${CR_VERSION}-0_amd64.deb" \
@@ -223,7 +231,7 @@ COPY /engine/sycl/serve                     /opt/strata/engine/sycl/serve
 # zero platforms register, and the engine dies with SYCL "No device of
 # requested type available" even though raw zeInit/zeDeviceGet work. The
 # libs ship inside the mkl package dependency chain; only the PATH was missing.
-ENV LD_LIBRARY_PATH=/opt/intel/oneapi/compiler/2026.1/lib:/opt/intel/oneapi/compiler/2026.1/lib/compiler:/opt/intel/oneapi/mkl/2026.1/lib:/opt/intel/oneapi/umf/1.1/lib:/opt/intel/oneapi/tcm/1.5/lib
+ENV LD_LIBRARY_PATH=/opt/intel/oneapi/compiler/2026.3/lib:/opt/intel/oneapi/compiler/2026.3/lib/compiler:/opt/intel/oneapi/mkl/2026.3/lib:/opt/intel/oneapi/umf/1.3/lib:/opt/intel/oneapi/tcm/1.7/lib
 
 # --- self-check at build time (fail the build, not the boot) ---
 # ldd proves the library closure. The engine itself is NOT run here: it
